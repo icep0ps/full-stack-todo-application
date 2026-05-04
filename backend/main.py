@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import os
 import sqlite3
@@ -11,7 +13,6 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from jose import JWTError, jwt
-from passlib.context import CryptContext
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
@@ -22,8 +23,6 @@ SECRET_KEY = os.getenv("SECRET_KEY", "development-secret-key-change-me")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 ALLOWED_ORIGINS = ["http://localhost:3000", "http://127.0.0.1:3000"]
-
-password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 logging.basicConfig(
     filename=LOG_PATH,
@@ -57,16 +56,16 @@ class LoginPayload(BaseModel):
     password: str = Field(min_length=8, max_length=128)
 
 
-class TokenResponse(BaseModel):
-    access_token: str
-    token_type: str
-    user: "UserResponse"
-
-
 class UserResponse(BaseModel):
     id: int
     email: EmailStr
     full_name: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str
+    user: UserResponse
 
 
 class ProtectedResponse(BaseModel):
@@ -129,6 +128,23 @@ def create_access_token(user_id: int) -> str:
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     payload = {"sub": str(user_id), "exp": expires_at}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    derived_key = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100_000)
+    return f"{salt.hex()}:{derived_key.hex()}"
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    try:
+        salt_hex, derived_key_hex = password_hash.split(":", maxsplit=1)
+    except ValueError:
+        return False
+
+    salt = bytes.fromhex(salt_hex)
+    derived_key = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100_000)
+    return hmac.compare_digest(derived_key.hex(), derived_key_hex)
 
 
 def serialize_user(row: sqlite3.Row) -> UserResponse:
@@ -218,7 +234,7 @@ def healthcheck() -> dict[str, str]:
 
 @app.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterPayload) -> UserResponse:
-    password_hash = password_context.hash(payload.password)
+    password_hash = hash_password(payload.password)
     created_at = datetime.now(timezone.utc).isoformat()
 
     try:
@@ -255,7 +271,7 @@ def login(payload: LoginPayload) -> TokenResponse:
             (payload.email.lower(),),
         ).fetchone()
 
-    if user is None or not password_context.verify(payload.password, user["password_hash"]):
+    if user is None or not verify_password(payload.password, user["password_hash"]):
         logger.warning("Invalid credentials for %s", payload.email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
